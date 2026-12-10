@@ -13,7 +13,7 @@ import {
 } from '@/db/schema';
 import {
   cancelNotificationIds,
-  scheduleCycleNotifications,
+  scheduleCycleDosesNotifications,
 } from './notificationService';
 import {
   buildScheduledIso,
@@ -113,6 +113,29 @@ function buildOccurrenceSlots(
   return slots;
 }
 
+async function persistScheduledDoseNotifications(
+  cycleId: number,
+  scheduledMap: Map<number, string>
+): Promise<string[]> {
+  const notifIds = Array.from(scheduledMap.values());
+
+  await db.transaction(async (tx) => {
+    for (const [doseLogId, notificationId] of scheduledMap.entries()) {
+      await tx
+        .update(doseLogs)
+        .set({ notificationId })
+        .where(eq(doseLogs.id, doseLogId));
+    }
+
+    await tx
+      .update(treatmentCycles)
+      .set({ notificationIds: JSON.stringify(notifIds) })
+      .where(eq(treatmentCycles.id, cycleId));
+  });
+
+  return notifIds;
+}
+
 export async function createMedicationWithCycle(
   input: CreateMedicationInput
 ): Promise<MedicationWithCycle> {
@@ -136,80 +159,92 @@ export async function createMedicationWithCycle(
       targetOccurrences
     );
 
-    const { createdMed, createdCycle } = await db.transaction(async (tx) => {
-      const [medRow] = await tx
-        .insert(medications)
-        .values({
-          commercialName,
-          activeIngredient,
-          concentration,
-          type: input.type,
-          status: 'ativo',
-          boxPhotoBase64: input.boxPhotoBase64 || null,
-          pillShape: input.pillShape,
-          pillColorPrimary: input.pillColorPrimary,
-          pillColorSecondary: input.pillColorSecondary,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
-
-      const [cycleRow] = await tx
-        .insert(treatmentCycles)
-        .values({
-          medicationId: medRow.id,
-          doseAmount: input.cycle.doseAmount.trim() || '1 dose',
-          recurrenceType: 'fixed_times',
-          intervalHours: null,
-          scheduledTimes: JSON.stringify(scheduledTimes),
-          daysOfWeek: JSON.stringify(daysOfWeek),
-          isContinuous: false,
-          targetOccurrences,
-          durationDays,
-          takenCount: 0,
-          startDate,
-          endDate: null,
-          isActive: true,
-          notificationIds: '[]',
-          createdAt: now,
-        })
-        .returning();
-
-      if (slots.length > 0) {
-        await tx.insert(doseLogs).values(
-          slots.map((scheduledAt) => ({
-            treatmentCycleId: cycleRow.id,
-            medicationId: medRow.id,
-            scheduledAt,
-            status: 'pendente' as const,
-            takenAt: null,
-            snoozedUntil: null,
-            notes: null,
+    const { createdMed, createdCycle, createdDoseLogs } = await db.transaction(
+      async (tx) => {
+        const [medRow] = await tx
+          .insert(medications)
+          .values({
+            commercialName,
+            activeIngredient,
+            concentration,
+            type: input.type,
+            status: 'ativo',
+            boxPhotoBase64: input.boxPhotoBase64 || null,
+            pillShape: input.pillShape,
+            pillColorPrimary: input.pillColorPrimary,
+            pillColorSecondary: input.pillColorSecondary,
             createdAt: now,
-          }))
-        );
+            updatedAt: now,
+          })
+          .returning();
+
+        const [cycleRow] = await tx
+          .insert(treatmentCycles)
+          .values({
+            medicationId: medRow.id,
+            doseAmount: input.cycle.doseAmount.trim() || '1 dose',
+            recurrenceType: 'fixed_times',
+            intervalHours: null,
+            scheduledTimes: JSON.stringify(scheduledTimes),
+            daysOfWeek: JSON.stringify(daysOfWeek),
+            isContinuous: false,
+            targetOccurrences,
+            durationDays,
+            takenCount: 0,
+            startDate,
+            endDate: null,
+            isActive: true,
+            notificationIds: '[]',
+            createdAt: now,
+          })
+          .returning();
+
+        const insertedLogs =
+          slots.length > 0
+            ? await tx
+                .insert(doseLogs)
+                .values(
+                  slots.map((scheduledAt) => ({
+                    treatmentCycleId: cycleRow.id,
+                    medicationId: medRow.id,
+                    scheduledAt,
+                    status: 'pendente' as const,
+                    takenAt: null,
+                    snoozedUntil: null,
+                    notificationId: null,
+                    snoozeNotificationId: null,
+                    notes: null,
+                    createdAt: now,
+                  }))
+                )
+                .returning()
+            : [];
+
+        return {
+          createdMed: medRow,
+          createdCycle: cycleRow,
+          createdDoseLogs: insertedLogs,
+        };
       }
+    );
 
-      return { createdMed: medRow, createdCycle: cycleRow };
-    });
-
-    const notifIds = await scheduleCycleNotifications({
+    const scheduledMap = await scheduleCycleDosesNotifications({
       medicationId: createdMed.id,
       cycleId: createdCycle.id,
       commercialName: createdMed.commercialName,
       concentration: createdMed.concentration,
       doseAmount: createdCycle.doseAmount,
-      recurrenceType: createdCycle.recurrenceType,
-      scheduledTimes,
-      daysOfWeek,
-      occurrenceSlots: slots,
+      doses: createdDoseLogs.map((d) => ({
+        id: d.id,
+        scheduledAt: d.scheduledAt,
+      })),
     });
 
-    if (notifIds.length > 0) {
-      await db
-        .update(treatmentCycles)
-        .set({ notificationIds: JSON.stringify(notifIds) })
-        .where(eq(treatmentCycles.id, createdCycle.id));
+    if (scheduledMap.size > 0) {
+      const notifIds = await persistScheduledDoseNotifications(
+        createdCycle.id,
+        scheduledMap
+      );
       createdCycle.notificationIds = JSON.stringify(notifIds);
     }
 
@@ -318,10 +353,21 @@ export async function archiveMedication(medicationId: number): Promise<void> {
     if (!detail) throw new Error('Medicamento não encontrado.');
 
     const activeCycles = detail.allCycles.filter((c) => c.isActive);
+    const idsToCancel: string[] = [];
     for (const cycle of activeCycles) {
-      const notifIds: string[] = JSON.parse(cycle.notificationIds || '[]');
-      await cancelNotificationIds(notifIds);
+      const cycleNotifIds: string[] = JSON.parse(cycle.notificationIds || '[]');
+      idsToCancel.push(...cycleNotifIds);
+
+      const cycleLogs = await db
+        .select()
+        .from(doseLogs)
+        .where(eq(doseLogs.treatmentCycleId, cycle.id));
+      for (const log of cycleLogs) {
+        if (log.notificationId) idsToCancel.push(log.notificationId);
+        if (log.snoozeNotificationId) idsToCancel.push(log.snoozeNotificationId);
+      }
     }
+    await cancelNotificationIds(idsToCancel);
 
     await db.transaction(async (tx) => {
       for (const cycle of activeCycles) {
@@ -334,6 +380,11 @@ export async function archiveMedication(medicationId: number): Promise<void> {
               gt(doseLogs.scheduledAt, nowLocalIso)
             )
           );
+
+        await tx
+          .update(doseLogs)
+          .set({ notificationId: null, snoozeNotificationId: null })
+          .where(eq(doseLogs.treatmentCycleId, cycle.id));
 
         await tx
           .update(treatmentCycles)
@@ -372,10 +423,21 @@ export async function reactivateMedicationWithNewCycle(
 
     // Cancela lembretes de qualquer ciclo anterior que ainda esteja marcado como ativo
     const activeOldCycles = detail.allCycles.filter((c) => c.isActive);
+    const oldNotifIds: string[] = [];
     for (const oldCycle of activeOldCycles) {
       const notifIds: string[] = JSON.parse(oldCycle.notificationIds || '[]');
-      await cancelNotificationIds(notifIds);
+      oldNotifIds.push(...notifIds);
+
+      const oldLogs = await db
+        .select()
+        .from(doseLogs)
+        .where(eq(doseLogs.treatmentCycleId, oldCycle.id));
+      for (const log of oldLogs) {
+        if (log.notificationId) oldNotifIds.push(log.notificationId);
+        if (log.snoozeNotificationId) oldNotifIds.push(log.snoozeNotificationId);
+      }
     }
+    await cancelNotificationIds(oldNotifIds);
 
     const { scheduledTimes, daysOfWeek, durationDays, targetOccurrences } =
       normalizeCycleSchedule(cycleInput);
@@ -386,8 +448,13 @@ export async function reactivateMedicationWithNewCycle(
       targetOccurrences
     );
 
-    const newCycle = await db.transaction(async (tx) => {
+    const { newCycle, createdDoseLogs } = await db.transaction(async (tx) => {
       for (const oldCycle of activeOldCycles) {
+        await tx
+          .update(doseLogs)
+          .set({ notificationId: null, snoozeNotificationId: null })
+          .where(eq(doseLogs.treatmentCycleId, oldCycle.id));
+
         await tx
           .update(treatmentCycles)
           .set({
@@ -419,45 +486,48 @@ export async function reactivateMedicationWithNewCycle(
         })
         .returning();
 
-      if (slots.length > 0) {
-        await tx.insert(doseLogs).values(
-          slots.map((scheduledAt) => ({
-            treatmentCycleId: cycleRow.id,
-            medicationId: detail.id,
-            scheduledAt,
-            status: 'pendente' as const,
-            takenAt: null,
-            snoozedUntil: null,
-            notes: null,
-            createdAt: now,
-          }))
-        );
-      }
+      const insertedLogs =
+        slots.length > 0
+          ? await tx
+              .insert(doseLogs)
+              .values(
+                slots.map((scheduledAt) => ({
+                  treatmentCycleId: cycleRow.id,
+                  medicationId: detail.id,
+                  scheduledAt,
+                  status: 'pendente' as const,
+                  takenAt: null,
+                  snoozedUntil: null,
+                  notificationId: null,
+                  snoozeNotificationId: null,
+                  notes: null,
+                  createdAt: now,
+                }))
+              )
+              .returning()
+          : [];
 
       await tx
         .update(medications)
         .set({ status: 'ativo', updatedAt: now })
         .where(eq(medications.id, medicationId));
 
-      return cycleRow;
+      return { newCycle: cycleRow, createdDoseLogs: insertedLogs };
     });
 
-    const notifIds = await scheduleCycleNotifications({
+    const scheduledMap = await scheduleCycleDosesNotifications({
       medicationId: detail.id,
       cycleId: newCycle.id,
       commercialName: detail.commercialName,
       concentration: detail.concentration,
       doseAmount: newCycle.doseAmount,
-      recurrenceType: newCycle.recurrenceType,
-      scheduledTimes,
-      daysOfWeek,
-      occurrenceSlots: slots,
+      doses: createdDoseLogs.map((d) => ({
+        id: d.id,
+        scheduledAt: d.scheduledAt,
+      })),
     });
 
-    await db
-      .update(treatmentCycles)
-      .set({ notificationIds: JSON.stringify(notifIds) })
-      .where(eq(treatmentCycles.id, newCycle.id));
+    await persistScheduledDoseNotifications(newCycle.id, scheduledMap);
   } catch (error) {
     console.error('[MedicationService] Erro ao reativar medicamento:', error);
     throw error;

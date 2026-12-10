@@ -99,6 +99,8 @@ export const doseLogs = sqliteTable('dose_logs', {
   status: text('status').$type<DoseStatus>().notNull().default('pendente'),
   takenAt: text('taken_at'),
   snoozedUntil: text('snoozed_until'),
+  notificationId: text('notification_id'),
+  snoozeNotificationId: text('snooze_notification_id'),
   notes: text('notes'),
   createdAt: text('created_at').notNull(),
 });
