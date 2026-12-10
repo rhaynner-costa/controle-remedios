@@ -16,6 +16,24 @@ export function checkpointDatabase(): void {
   }
 }
 
+export function ensureDoseLogsNotificationColumns(
+  database: typeof expoDb = expoDb
+): void {
+  const columns = database.getAllSync<{ name: string }>(
+    'PRAGMA table_info(dose_logs);'
+  );
+  const columnNames = new Set(columns.map((c) => c.name));
+
+  if (!columnNames.has('notification_id')) {
+    database.execSync('ALTER TABLE dose_logs ADD COLUMN notification_id TEXT;');
+  }
+  if (!columnNames.has('snooze_notification_id')) {
+    database.execSync(
+      'ALTER TABLE dose_logs ADD COLUMN snooze_notification_id TEXT;'
+    );
+  }
+}
+
 export function initializeDatabase(): void {
   try {
     expoDb.execSync(`
@@ -73,6 +91,8 @@ export function initializeDatabase(): void {
         status TEXT NOT NULL DEFAULT 'pendente',
         taken_at TEXT,
         snoozed_until TEXT,
+        notification_id TEXT,
+        snooze_notification_id TEXT,
         notes TEXT,
         created_at TEXT NOT NULL
       );
@@ -81,6 +101,8 @@ export function initializeDatabase(): void {
       CREATE INDEX IF NOT EXISTS idx_cycles_medication ON treatment_cycles(medication_id, is_active);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_dose_logs_unique_slot ON dose_logs(treatment_cycle_id, scheduled_at);
     `);
+
+    ensureDoseLogsNotificationColumns(expoDb);
   } catch (error) {
     console.error('[DB] Falha ao inicializar tabelas SQLite:', error);
     throw error;

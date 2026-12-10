@@ -5,7 +5,13 @@ import * as Notifications from 'expo-notifications';
 import * as SQLite from 'expo-sqlite';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import { eq } from 'drizzle-orm';
-import { checkpointDatabase, DATABASE_NAME, db, expoDb } from '@/db/client';
+import {
+  checkpointDatabase,
+  DATABASE_NAME,
+  db,
+  ensureDoseLogsNotificationColumns,
+  expoDb,
+} from '@/db/client';
 import * as schema from '@/db/schema';
 import {
   doseLogs,
@@ -14,7 +20,7 @@ import {
   userProfile,
   Medication,
 } from '@/db/schema';
-import { scheduleCycleNotifications } from './notificationService';
+import { scheduleCycleDosesNotifications } from './notificationService';
 import { getBackupTimestamp } from '@/utils/dateUtils';
 
 const TEMP_IMPORT_DB_NAME = 'temp_import_backup.db';
@@ -127,6 +133,8 @@ export async function importDatabaseFile(): Promise<{
         }
       }
 
+      ensureDoseLogsNotificationColumns(tempExpoDb);
+
       const tempDb = drizzle(tempExpoDb, { schema });
       [users, meds, cycles, logs] = await Promise.all([
         tempDb.select().from(userProfile),
@@ -178,7 +186,13 @@ export async function importDatabaseFile(): Promise<{
     }
 
     if (logs.length > 0) {
-      await db.insert(doseLogs).values(logs);
+      await db.insert(doseLogs).values(
+        logs.map((l) => ({
+          ...l,
+          notificationId: null,
+          snoozeNotificationId: null,
+        }))
+      );
     }
 
     checkpointDatabase();
@@ -192,38 +206,42 @@ export async function importDatabaseFile(): Promise<{
     for (const cycle of cycles) {
       const parentMed = medMap.get(cycle.medicationId);
       if (!parentMed || parentMed.status !== 'ativo' || !cycle.isActive) {
+        await db
+          .update(treatmentCycles)
+          .set({ notificationIds: '[]' })
+          .where(eq(treatmentCycles.id, cycle.id));
         continue;
       }
 
-      const scheduledTimes: string[] = JSON.parse(
-        cycle.scheduledTimes || '["08:00"]'
-      );
-      const daysOfWeek: number[] = JSON.parse(
-        cycle.daysOfWeek || '[0,1,2,3,4,5,6]'
-      );
-
-      const pendingCycleSlots = logs
+      const pendingCycleDoses = logs
         .filter(
           (l) => l.treatmentCycleId === cycle.id && l.status === 'pendente'
         )
-        .map((l) => l.scheduledAt);
+        .map((l) => ({ id: l.id, scheduledAt: l.scheduledAt }));
 
-      const notifIds = await scheduleCycleNotifications({
+      const scheduledMap = await scheduleCycleDosesNotifications({
         medicationId: parentMed.id,
         cycleId: cycle.id,
         commercialName: parentMed.commercialName,
         concentration: parentMed.concentration,
         doseAmount: cycle.doseAmount,
-        recurrenceType: cycle.recurrenceType,
-        scheduledTimes,
-        daysOfWeek,
-        occurrenceSlots: pendingCycleSlots,
+        doses: pendingCycleDoses,
       });
 
-      await db
-        .update(treatmentCycles)
-        .set({ notificationIds: JSON.stringify(notifIds) })
-        .where(eq(treatmentCycles.id, cycle.id));
+      const notifIds = Array.from(scheduledMap.values());
+      await db.transaction(async (tx) => {
+        for (const [doseLogId, notificationId] of scheduledMap.entries()) {
+          await tx
+            .update(doseLogs)
+            .set({ notificationId })
+            .where(eq(doseLogs.id, doseLogId));
+        }
+
+        await tx
+          .update(treatmentCycles)
+          .set({ notificationIds: JSON.stringify(notifIds) })
+          .where(eq(treatmentCycles.id, cycle.id));
+      });
     }
 
     return {

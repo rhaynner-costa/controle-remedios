@@ -16,7 +16,46 @@ import {
   isScheduledTimeReached,
 } from '@/utils/dateUtils';
 import { archiveMedication } from './medicationService';
-import { scheduleSnoozeNotification } from './notificationService';
+import {
+  cancelDoseScheduledNotifications,
+  cancelNotificationIds,
+  scheduleDoseNotification,
+  scheduleSnoozeNotification,
+} from './notificationService';
+
+async function updateCycleNotificationIds(
+  cycleId: number,
+  options: { add?: string[]; remove?: string[] }
+): Promise<void> {
+  const [cycle] = await db
+    .select()
+    .from(treatmentCycles)
+    .where(eq(treatmentCycles.id, cycleId))
+    .limit(1);
+
+  if (!cycle) return;
+
+  let currentIds: string[] = [];
+  try {
+    currentIds = JSON.parse(cycle.notificationIds || '[]');
+  } catch {
+    currentIds = [];
+  }
+
+  const removeSet = new Set(options.remove ?? []);
+  const nextIds = currentIds.filter((id) => !removeSet.has(id));
+
+  for (const id of options.add ?? []) {
+    if (id && !nextIds.includes(id)) {
+      nextIds.push(id);
+    }
+  }
+
+  await db
+    .update(treatmentCycles)
+    .set({ notificationIds: JSON.stringify(nextIds) })
+    .where(eq(treatmentCycles.id, cycleId));
+}
 
 export interface DailyDoseItem {
   doseLog: DoseLog;
@@ -103,16 +142,41 @@ export async function syncDailyDosesForDate(
             .limit(1);
 
           if (existing.length === 0) {
-            await db.insert(doseLogs).values({
-              treatmentCycleId: cycle.id,
-              medicationId: med.id,
-              scheduledAt,
-              status: 'pendente',
-              takenAt: null,
-              snoozedUntil: null,
-              notes: null,
-              createdAt: nowIso,
-            });
+            const [inserted] = await db
+              .insert(doseLogs)
+              .values({
+                treatmentCycleId: cycle.id,
+                medicationId: med.id,
+                scheduledAt,
+                status: 'pendente',
+                takenAt: null,
+                snoozedUntil: null,
+                notificationId: null,
+                snoozeNotificationId: null,
+                notes: null,
+                createdAt: nowIso,
+              })
+              .returning();
+
+            if (inserted) {
+              const notifId = await scheduleDoseNotification({
+                doseLogId: inserted.id,
+                medicationId: med.id,
+                cycleId: cycle.id,
+                commercialName: med.commercialName,
+                concentration: med.concentration,
+                doseAmount: cycle.doseAmount,
+                scheduledAt: inserted.scheduledAt,
+              });
+              if (notifId) {
+                await db
+                  .update(doseLogs)
+                  .set({ notificationId: notifId })
+                  .where(eq(doseLogs.id, inserted.id));
+                await updateCycleNotificationIds(cycle.id, { add: [notifId] });
+              }
+            }
+
             currentCount += 1;
           }
         }
@@ -239,14 +303,30 @@ export async function markDoseAsTaken(
       );
     }
 
+    const cancelledIds = await cancelDoseScheduledNotifications({
+      doseLogId: log.id,
+      cycleId: log.treatmentCycleId,
+      scheduledAt: log.scheduledAt,
+      notificationId: log.notificationId,
+      snoozeNotificationId: log.snoozeNotificationId,
+    });
+
     await db
       .update(doseLogs)
       .set({
         status: 'tomado',
         takenAt: takenIso,
         snoozedUntil: null,
+        notificationId: null,
+        snoozeNotificationId: null,
       })
       .where(eq(doseLogs.id, doseLogId));
+
+    if (cancelledIds.length > 0) {
+      await updateCycleNotificationIds(log.treatmentCycleId, {
+        remove: cancelledIds,
+      });
+    }
 
     const takenLogs = await db
       .select()
@@ -308,14 +388,30 @@ export async function markDoseAsSkipped(doseLogId: number): Promise<void> {
       );
     }
 
+    const cancelledIds = await cancelDoseScheduledNotifications({
+      doseLogId: log.id,
+      cycleId: log.treatmentCycleId,
+      scheduledAt: log.scheduledAt,
+      notificationId: log.notificationId,
+      snoozeNotificationId: log.snoozeNotificationId,
+    });
+
     await db
       .update(doseLogs)
       .set({
         status: 'pulado',
         takenAt: null,
         snoozedUntil: null,
+        notificationId: null,
+        snoozeNotificationId: null,
       })
       .where(eq(doseLogs.id, doseLogId));
+
+    if (cancelledIds.length > 0) {
+      await updateCycleNotificationIds(log.treatmentCycleId, {
+        remove: cancelledIds,
+      });
+    }
   } catch (error) {
     console.error('[ScheduleService] Erro ao marcar dose como pulada:', error);
     throw error;
@@ -378,6 +474,72 @@ export async function revertDoseToPending(doseLogId: number): Promise<void> {
         .set({ status: 'ativo', updatedAt: new Date().toISOString() })
         .where(eq(medications.id, cycle.medicationId));
     }
+
+    // Se a dose voltou a ficar pendente antes da hora agendada, reagenda a notificação
+    if (cycle && (cycle.isActive || shouldReactivate)) {
+      const [med] = await db
+        .select()
+        .from(medications)
+        .where(eq(medications.id, cycle.medicationId))
+        .limit(1);
+
+      if (med && med.status === 'ativo') {
+        const dosesToReschedule = shouldReactivate
+          ? await db
+              .select()
+              .from(doseLogs)
+              .where(
+                and(
+                  eq(doseLogs.treatmentCycleId, cycle.id),
+                  eq(doseLogs.status, 'pendente')
+                )
+              )
+          : !log.notificationId
+            ? [log]
+            : [];
+
+        const addedNotifIds: string[] = [];
+        const removedNotifIds: string[] = [];
+        for (const pendingDose of dosesToReschedule) {
+          if (pendingDose.notificationId) continue;
+
+          // Evita duplicidade caso ainda exista notificação legada no SO para o mesmo slot
+          const staleIds = await cancelDoseScheduledNotifications({
+            doseLogId: pendingDose.id,
+            cycleId: cycle.id,
+            scheduledAt: pendingDose.scheduledAt,
+            notificationId: pendingDose.notificationId,
+            snoozeNotificationId: pendingDose.snoozeNotificationId,
+          });
+          removedNotifIds.push(...staleIds);
+
+          const notifId = await scheduleDoseNotification({
+            doseLogId: pendingDose.id,
+            medicationId: med.id,
+            cycleId: cycle.id,
+            commercialName: med.commercialName,
+            concentration: med.concentration,
+            doseAmount: cycle.doseAmount,
+            scheduledAt: pendingDose.scheduledAt,
+          });
+
+          if (notifId) {
+            await db
+              .update(doseLogs)
+              .set({ notificationId: notifId, snoozeNotificationId: null })
+              .where(eq(doseLogs.id, pendingDose.id));
+            addedNotifIds.push(notifId);
+          }
+        }
+
+        if (addedNotifIds.length > 0 || removedNotifIds.length > 0) {
+          await updateCycleNotificationIds(cycle.id, {
+            add: addedNotifIds,
+            remove: removedNotifIds,
+          });
+        }
+      }
+    }
   } catch (error) {
     console.error('[ScheduleService] Erro ao reverter status da dose:', error);
     throw error;
@@ -413,13 +575,12 @@ export async function snoozeDose15Minutes(doseLogId: number): Promise<void> {
 
     if (!med || !cycle) throw new Error('Medicamento ou ciclo não encontrado.');
 
-    const snoozeDate = new Date(Date.now() + 15 * 60 * 1000);
-    await db
-      .update(doseLogs)
-      .set({ snoozedUntil: snoozeDate.toISOString() })
-      .where(eq(doseLogs.id, doseLogId));
+    if (log.snoozeNotificationId) {
+      await cancelNotificationIds([log.snoozeNotificationId]);
+    }
 
-    await scheduleSnoozeNotification({
+    const snoozeDate = new Date(Date.now() + 15 * 60 * 1000);
+    const snoozeNotifId = await scheduleSnoozeNotification({
       medicationId: med.id,
       cycleId: cycle.id,
       doseLogId: log.id,
@@ -427,23 +588,66 @@ export async function snoozeDose15Minutes(doseLogId: number): Promise<void> {
       doseAmount: cycle.doseAmount,
       minutes: 15,
     });
+
+    await db
+      .update(doseLogs)
+      .set({
+        snoozedUntil: snoozeDate.toISOString(),
+        snoozeNotificationId: snoozeNotifId,
+      })
+      .where(eq(doseLogs.id, doseLogId));
   } catch (error) {
     console.error('[ScheduleService] Erro ao adiar dose:', error);
     throw error;
   }
 }
 
-export async function getDoseHistory(limit: number = 100): Promise<DailyDoseItem[]> {
+export type HistoryStatusFilter = 'todas' | 'nao_tomadas' | 'tomadas';
+
+export interface DoseHistoryFilters {
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
+  statusFilter?: HistoryStatusFilter;
+  limit?: number;
+}
+
+export async function getDoseHistory(
+  filters: DoseHistoryFilters = {}
+): Promise<DailyDoseItem[]> {
   try {
     await markOverdueDosesAsMissed();
 
-    // Todas as doses até o fim de hoje (doses futuras ainda não aparecem)
-    const combined = await db
-      .select()
-      .from(doseLogs)
-      .where(lte(doseLogs.scheduledAt, `${getLocalDateString()}T23:59:59`))
-      .orderBy(desc(doseLogs.scheduledAt))
-      .limit(limit);
+    const todayEnd = `${getLocalDateString()}T23:59:59`;
+    const requestedEnd = filters.endDate
+      ? `${filters.endDate}T23:59:59`
+      : todayEnd;
+    const effectiveEnd = requestedEnd < todayEnd ? requestedEnd : todayEnd;
+
+    const conditions = [lte(doseLogs.scheduledAt, effectiveEnd)];
+
+    if (filters.startDate) {
+      conditions.push(gte(doseLogs.scheduledAt, `${filters.startDate}T00:00:00`));
+    }
+
+    if (filters.statusFilter === 'tomadas') {
+      conditions.push(eq(doseLogs.status, 'tomado'));
+    } else if (filters.statusFilter === 'nao_tomadas') {
+      conditions.push(inArray(doseLogs.status, ['nao_tomado', 'pulado']));
+    }
+
+    const combined =
+      filters.startDate || filters.endDate
+        ? await db
+            .select()
+            .from(doseLogs)
+            .where(and(...conditions))
+            .orderBy(desc(doseLogs.scheduledAt))
+        : await db
+            .select()
+            .from(doseLogs)
+            .where(and(...conditions))
+            .orderBy(desc(doseLogs.scheduledAt))
+            .limit(filters.limit ?? 300);
 
     return await hydrateDoseItems(combined, false);
   } catch (error) {
